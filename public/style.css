@@ -1,0 +1,10 @@
+:root { font-family: system-ui, sans-serif; color: #1a1a1a; background: #f7f6f2; }
+main { max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+.lede { color: #555; }
+button { font: inherit; padding: .55rem .9rem; margin: .25rem .25rem .25rem 0; border: 1px solid #1a1a1a; background: #fff; border-radius: 6px; cursor: pointer; }
+button:hover { background: #1a1a1a; color: #fff; }
+label { display: block; margin: .5rem 0; }
+input, textarea { font: inherit; width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid #999; border-radius: 6px; }
+pre { background: #111; color: #9fe49f; padding: 1rem; border-radius: 6px; overflow-x: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-all; }
+#status { min-height: 1.5em; font-weight: 600; }
+.row { margin-top: .5rem; }

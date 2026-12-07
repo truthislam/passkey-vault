@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passkey Vault demo</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<main>
+  <h1>Passkey Vault</h1>
+  <p class="lede">Notes encrypted on this device with a key from your passkey. The server stores only ciphertext.</p>
+
+  <section id="locked">
+    <button id="create">Create a vault with a passkey</button>
+    <button id="unlock">Unlock with passkey</button>
+    <details>
+      <summary>Unlock with recovery passphrase</summary>
+      <label>Vault ID <input id="rec-id" autocomplete="off"></label>
+      <label>Passphrase <input id="rec-pass" autocomplete="off"></label>
+      <button id="recover">Unlock</button>
+    </details>
+  </section>
+
+  <section id="unlocked" hidden>
+    <p>Vault <code id="vault-id"></code> · version <span id="version"></span></p>
+    <textarea id="note" rows="8" placeholder="Write something private…"></textarea>
+    <div class="row">
+      <button id="save">Encrypt and save</button>
+      <button id="add-device">Add a passkey on this device</button>
+      <button id="lock">Lock</button>
+    </div>
+    <h2>What the server sees</h2>
+    <pre id="raw"></pre>
+  </section>
+
+  <p id="status" role="status"></p>
+</main>
+</body>
+</html>

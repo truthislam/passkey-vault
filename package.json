@@ -1,0 +1,9 @@
+{
+  "name": "passkey-vault",
+  "version": "1.0.0",
+  "description": "Zero-knowledge encrypted storage keyed by a passkey (WebAuthn PRF). The server only ever sees ciphertext.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.5" },
+  "scripts": { "start": "node server/server.js", "test": "node --test" }
+}
