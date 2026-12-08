@@ -8,11 +8,15 @@ Encrypted storage where **the key comes from your passkey and the server only ev
 
 No passwords to leak and no key on the server. If the database is stolen, the thief gets random bytes.
 
-Zero dependencies (Node's built-in `node:http`, `node:sqlite` and Web Crypto). 19 tests.
+Zero dependencies (Node's built-in `node:http`, `node:sqlite` and Web Crypto). 22 tests.
+
+**Try it live: [passkey-vault.odbaweb.workers.dev](https://passkey-vault.odbaweb.workers.dev)**. It needs a browser and
+passkey provider that support the WebAuthn PRF extension. Demo vaults are deleted after 24 hours unused.
 
 ```bash
-npm start      # http://localhost:8787  (browser demo)
+npm start                    # http://localhost:8787  (browser demo)
 npm test
+node scripts/smoke.js <url>  # run the real client against any running copy, local or live
 ```
 
 ## The idea in one picture
@@ -78,12 +82,17 @@ All three have tests.
 
 - `src/vault-crypto.js`: all the cryptography (about 120 lines, Web Crypto only, runs in browser and Node).
 - `src/client.js`: create, open, save with merge, add a device.
-- `server/server.js`: the API, plus a strict CSP for the demo page.
+- `server/api.js`: the API. Web-standard Request/Response over a three-method SQLite store, so one copy runs
+  in both hosts below.
+- `server/server.js`: the Node host (`node:http`, `node:sqlite`), plus a strict CSP for the demo page.
+- `worker/worker.js`: the Cloudflare host for the live demo. One Durable Object owns a SQLite database, so writes
+  are serialized and the compare-and-swap holds there too. `npx wrangler deploy` builds and deploys it.
 - `public/`: the browser demo: passkey create/unlock, recovery passphrase, and a live "what the server sees" panel.
 
 ## Limits (read before using this for real)
 
-- **A demo, not a product.** No rate limiting, no account deletion, no audit log.
+- **A demo, not a product.** No rate limiting, no account deletion, no audit log. The live demo deletes vaults
+  unused for 24 hours and holds at most 2,000; both limits have tests.
 - **Removing a device is not implemented.** Real revocation also needs a new data key (rotation), because a
   removed device may have kept the old one.
 - **Rollback.** A malicious server can't forge data, but it could serve an older, genuine version. A client that
