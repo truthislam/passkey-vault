@@ -1,41 +1,52 @@
-// The server: stores ciphertext and nothing else.
-//
-// It never receives a key that can decrypt. It holds, per vault:
-//   - the encrypted contents, their IV and a version number
-//   - per slot: the wrapped data key and SHA-256 of that slot's auth token
+// Node host for the vault API (server/api.js), plus the browser demo's static files.
 //
 // Zero dependencies: node:http and node:sqlite (built into Node 22.5+).
+// The same API runs on Cloudflare in worker/worker.js.
 
 import http from 'node:http';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createApi, MAX_BODY, SCHEMA, SECURITY_HEADERS } from './api.js';
 
-const MAX_BODY = 256 * 1024;
-const MAX_SLOTS = 10;
-const B64U = /^[A-Za-z0-9_-]+$/;
-const KINDS = new Set(['passkey', 'passphrase']);
-
-const sha256 = (s) => createHash('sha256').update(s).digest('hex');
-
-class HttpError extends Error {
-  constructor(status, code, extra = {}) { super(code); this.status = status; this.code = code; this.extra = extra; }
+export function openDb(path = ':memory:') {
+  const db = new DatabaseSync(path);
+  db.exec(SCHEMA);
+  return db;
 }
 
-function b64uField(obj, key, maxLen) {
-  const v = obj?.[key];
-  if (typeof v !== 'string' || !v.length || v.length > maxLen || !B64U.test(v)) {
-    throw new HttpError(400, `bad_${key}`);
-  }
-  return v;
+/** node:sqlite as the three-method store api.js expects. */
+export function nodeStore(db) {
+  const cache = new Map();
+  const stmt = (sql) => cache.get(sql) ?? cache.set(sql, db.prepare(sql)).get(sql);
+  return {
+    run: (sql, ...args) => Number(stmt(sql).run(...args).changes),
+    get: (sql, ...args) => stmt(sql).get(...args),
+    tx(fn) {
+      db.exec('BEGIN');
+      try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; }
+    },
+  };
 }
 
-function readJson(req) {
+// Static files for the browser demo. A fixed map, so no path can escape it.
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+export const STATIC = {
+  '/': ['public/index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['public/app.js', 'text/javascript'],
+  '/style.css': ['public/style.css', 'text/css'],
+  '/src/vault-crypto.js': ['src/vault-crypto.js', 'text/javascript'],
+  '/src/client.js': ['src/client.js', 'text/javascript'],
+};
+
+class TooLarge extends Error {}
+
+// Read the body with a hard cap, so a huge upload is refused, not buffered.
+function readBody(req) {
   return new Promise((resolve, reject) => {
     if (Number(req.headers['content-length']) > MAX_BODY) {
       req.resume(); // discard the body, but keep the socket so the 413 reaches the client
-      return reject(new HttpError(413, 'too_large'));
+      return reject(new TooLarge());
     }
     let size = 0;
     let tooLarge = false;
@@ -43,163 +54,39 @@ function readJson(req) {
     req.on('data', (c) => {
       if (tooLarge) return; // keep draining, stop storing
       size += c.length;
-      if (size > MAX_BODY) { tooLarge = true; chunks.length = 0; reject(new HttpError(413, 'too_large')); return; }
+      if (size > MAX_BODY) { tooLarge = true; chunks.length = 0; reject(new TooLarge()); return; }
       chunks.push(c);
     });
-    req.on('end', () => {
-      if (tooLarge) return;
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch { reject(new HttpError(400, 'bad_json')); }
-    });
+    req.on('end', () => { if (!tooLarge) resolve(Buffer.concat(chunks)); });
     req.on('error', reject);
   });
 }
 
-export function openDb(path = ':memory:') {
-  const db = new DatabaseSync(path);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS vaults (
-      id TEXT PRIMARY KEY, version INTEGER NOT NULL, iv TEXT NOT NULL, ct TEXT NOT NULL, updated_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS slots (
-      vault_id TEXT NOT NULL REFERENCES vaults(id), slot_id TEXT NOT NULL, kind TEXT NOT NULL,
-      auth_hash TEXT NOT NULL, iv TEXT NOT NULL, wrapped TEXT NOT NULL, created_at INTEGER NOT NULL,
-      PRIMARY KEY (vault_id, slot_id));
-    CREATE UNIQUE INDEX IF NOT EXISTS slots_auth ON slots (vault_id, auth_hash);
-  `);
-  return db;
-}
-
-// Static files for the browser demo. A fixed map, so no path can escape it.
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const STATIC = {
-  '/': ['public/index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['public/app.js', 'text/javascript'],
-  '/style.css': ['public/style.css', 'text/css'],
-  '/src/vault-crypto.js': ['src/vault-crypto.js', 'text/javascript'],
-  '/src/client.js': ['src/client.js', 'text/javascript'],
-};
-const SECURITY_HEADERS = {
-  'content-security-policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-  'x-content-type-options': 'nosniff',
-  'referrer-policy': 'no-referrer',
-  'cache-control': 'no-store',
-};
-
-export function createVaultServer({ db = openDb() } = {}) {
-  const q = {
-    insertVault: db.prepare('INSERT INTO vaults (id, version, iv, ct, updated_at) VALUES (?, 1, ?, ?, ?)'),
-    insertSlot: db.prepare('INSERT INTO slots (vault_id, slot_id, kind, auth_hash, iv, wrapped, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
-    slotByAuth: db.prepare('SELECT slot_id, kind, iv, wrapped FROM slots WHERE vault_id = ? AND auth_hash = ?'),
-    vault: db.prepare('SELECT version, iv, ct FROM vaults WHERE id = ?'),
-    countSlots: db.prepare('SELECT COUNT(*) AS n FROM slots WHERE vault_id = ?'),
-    // Compare-and-swap in ONE statement: the write lands only if nobody else
-    // has written since the client read. Two racing writers cannot both win.
-    cas: db.prepare('UPDATE vaults SET version = version + 1, iv = ?, ct = ?, updated_at = ? WHERE id = ? AND version = ?'),
-  };
-
-  function authenticate(req, vaultId) {
-    const m = /^Bearer ([A-Za-z0-9_-]{20,100})$/.exec(req.headers.authorization || '');
-    // Same answer for "no such vault" and "wrong token": nothing to probe.
-    if (!m) throw new HttpError(401, 'unauthorized');
-    const slot = q.slotByAuth.get(vaultId, sha256(m[1]));
-    if (!slot) throw new HttpError(401, 'unauthorized');
-    return slot;
-  }
-
-  const current = (vaultId) => {
-    const v = q.vault.get(vaultId);
-    return { version: v.version, data: { iv: v.iv, ct: v.ct } };
-  };
-
-  async function route(req, url) {
-    const parts = url.pathname.split('/').filter(Boolean); // v1 vaults :id [data|slots] [:slot]
-    if (parts[0] !== 'v1' || parts[1] !== 'vaults') throw new HttpError(404, 'not_found');
-    const vaultId = parts[2];
-    if (vaultId !== undefined && (!B64U.test(vaultId) || vaultId.length > 64)) throw new HttpError(404, 'not_found');
-
-    // POST /v1/vaults: create
-    if (req.method === 'POST' && parts.length === 2) {
-      const body = await readJson(req);
-      const id = b64uField(body, 'vaultId', 64);
-      const slot = body.slot || {};
-      const now = Date.now();
-      if (!KINDS.has(slot.kind)) throw new HttpError(400, 'bad_kind');
-      try {
-        db.exec('BEGIN');
-        q.insertVault.run(id, b64uField(body.data, 'iv', 32), b64uField(body.data, 'ct', MAX_BODY), now);
-        q.insertSlot.run(id, b64uField(slot, 'slotId', 32), slot.kind, sha256(b64uField(slot, 'authToken', 100)),
-          b64uField(slot, 'iv', 32), b64uField(slot, 'wrapped', 200), now);
-        db.exec('COMMIT');
-      } catch (e) {
-        db.exec('ROLLBACK');
-        if (/UNIQUE|PRIMARY KEY/i.test(e.message)) throw new HttpError(409, 'vault_exists');
-        throw e;
-      }
-      return [201, { vaultId: id, version: 1 }];
-    }
-
-    // GET /v1/vaults/:id: the caller's own slot plus the ciphertext
-    if (req.method === 'GET' && parts.length === 3) {
-      const slot = authenticate(req, vaultId);
-      return [200, {
-        ...current(vaultId),
-        slot: { slotId: slot.slot_id, kind: slot.kind, iv: slot.iv, wrapped: slot.wrapped },
-      }];
-    }
-
-    // PUT /v1/vaults/:id/data: optimistic-concurrency write
-    if (req.method === 'PUT' && parts.length === 4 && parts[3] === 'data') {
-      authenticate(req, vaultId);
-      const body = await readJson(req);
-      if (!Number.isInteger(body.baseVersion) || body.baseVersion < 1) throw new HttpError(400, 'bad_baseVersion');
-      const r = q.cas.run(b64uField(body.data, 'iv', 32), b64uField(body.data, 'ct', MAX_BODY), Date.now(), vaultId, body.baseVersion);
-      if (r.changes === 0) {
-        // Last-write-wins would silently delete the other device's edits.
-        // Refuse, and send the current ciphertext so the client can merge.
-        throw new HttpError(409, 'version_conflict', { current: current(vaultId) });
-      }
-      return [200, { version: body.baseVersion + 1 }];
-    }
-
-    // PUT /v1/vaults/:id/slots/:slotId: add a device or a recovery passphrase
-    if (req.method === 'PUT' && parts.length === 5 && parts[3] === 'slots') {
-      authenticate(req, vaultId);
-      const slotId = parts[4];
-      if (!B64U.test(slotId) || slotId.length > 32) throw new HttpError(400, 'bad_slotId');
-      const body = await readJson(req);
-      if (!KINDS.has(body.kind)) throw new HttpError(400, 'bad_kind');
-      if (q.countSlots.get(vaultId).n >= MAX_SLOTS) throw new HttpError(409, 'too_many_slots');
-      try {
-        q.insertSlot.run(vaultId, slotId, body.kind, sha256(b64uField(body, 'authToken', 100)),
-          b64uField(body, 'iv', 32), b64uField(body, 'wrapped', 200), Date.now());
-      } catch (e) {
-        if (/UNIQUE|PRIMARY KEY/i.test(e.message)) throw new HttpError(409, 'slot_exists');
-        throw e;
-      }
-      return [201, { slotId }];
-    }
-
-    throw new HttpError(405, 'method_not_allowed');
-  }
+export function createVaultServer({ db = openDb(), options } = {}) {
+  const handle = createApi(nodeStore(db), options);
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    const send = (status, body, type = 'application/json') => {
-      res.writeHead(status, { ...SECURITY_HEADERS, 'content-type': type });
-      res.end(type === 'application/json' ? JSON.stringify(body) : body);
-    };
+    const send = (status, body, headers) => { res.writeHead(status, { ...SECURITY_HEADERS, ...headers }); res.end(body); };
+
     if (req.method === 'GET' && STATIC[url.pathname]) {
       const [file, type] = STATIC[url.pathname];
-      return send(200, readFileSync(ROOT + file), type);
+      return send(200, readFileSync(ROOT + file), { 'content-type': type });
     }
+
+    let body;
     try {
-      const [status, body] = await route(req, url);
-      send(status, body);
+      if (req.method !== 'GET' && req.method !== 'HEAD') body = await readBody(req);
     } catch (e) {
-      if (e instanceof HttpError) return send(e.status, { error: e.code, ...e.extra });
-      console.error(e);
-      send(500, { error: 'internal' });
+      if (e instanceof TooLarge) return send(413, JSON.stringify({ error: 'too_large' }), { 'content-type': 'application/json' });
+      return send(400, JSON.stringify({ error: 'bad_request' }), { 'content-type': 'application/json' });
     }
+
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string') headers.set(k, v);
+    headers.delete('content-length'); // the body is already read and capped
+    const response = await handle(new Request(url, { method: req.method, headers, body }));
+    send(response.status, Buffer.from(await response.arrayBuffer()), Object.fromEntries(response.headers));
   });
 }
 

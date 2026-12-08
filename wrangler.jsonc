@@ -1,0 +1,10 @@
+// Public demo on Cloudflare Workers. Deploy: npx wrangler deploy
+{
+  "name": "passkey-vault",
+  "main": "worker/worker.js",
+  "compatibility_date": "2026-07-01",
+  "build": { "command": "node worker/build-site.js" },
+  "assets": { "directory": ".site", "binding": "ASSETS", "not_found_handling": "none" },
+  "durable_objects": { "bindings": [{ "name": "VAULT", "class_name": "VaultStore" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VaultStore"] }]
+}
