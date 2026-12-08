@@ -1,5 +1,9 @@
 # passkey-vault
 
+[![tests](https://github.com/truthislam/passkey-vault/actions/workflows/test.yml/badge.svg)](https://github.com/truthislam/passkey-vault/actions/workflows/test.yml)
+
+**Skills shown:** WebAuthn passkeys · end-to-end encryption (AES-GCM, HKDF) · Node.js · security testing
+
 Encrypted storage where **the key comes from your passkey and the server only ever sees ciphertext.**
 
 No passwords to leak and no key on the server. If the database is stolen, the thief gets random bytes.
